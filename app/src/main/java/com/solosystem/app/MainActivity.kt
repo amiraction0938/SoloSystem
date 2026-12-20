@@ -92,6 +92,9 @@ class MainActivity : Activity() {
     )
     private var draft = ProfileDraft()
     private var draftReady = false
+
+    /** onCreate already rendered the whole UI; the first onResume must not build it a second time. */
+    private var skipNextResumeRender = true
     private var edName: EditText? = null
     private var edAge: EditText? = null
     private var edH: EditText? = null
@@ -125,7 +128,8 @@ class MainActivity : Activity() {
                     title = title,
                     message = message,
                     icon = if (isError) GlassIconType.WARNING else GlassIconType.CHECK_CIRCLE,
-                    isWarning = isError
+                    isWarning = isError,
+                    durationMs = (3200L + message.length * 70L).coerceIn(3200L, 12000L)
                 )
             },
             onUpdateAvailable = { tag, onConfirm ->
@@ -157,7 +161,11 @@ class MainActivity : Activity() {
         if (::repo.isInitialized) {
             repo.checkNewDay()
             backdropView.resumeEffects()
-            renderAll(animateContent = false)
+            if (skipNextResumeRender) {
+                skipNextResumeRender = false
+            } else {
+                renderAll(animateContent = false)
+            }
         }
     }
 
@@ -1184,12 +1192,12 @@ class MainActivity : Activity() {
             if (reply != null) {
                 val t = plain(reply)
                 coachCfg.save(key, t)
-                out.text = t
+                if (!isFinishing && !isDestroyed) out.text = t
             } else {
                 val old = coachCfg.saved(key)
                 out.text = old
                 out.visibility = if (old.isEmpty()) View.GONE else View.VISIBLE
-                if (!isFinishing) {
+                if (!isFinishing && !isDestroyed) {
                     bannerController.show(
                         tokens = tokens, title = "خطا", message = error ?: "نامشخص",
                         icon = GlassIconType.WARNING, isWarning = true
@@ -1433,6 +1441,15 @@ class MainActivity : Activity() {
 
         GeminiClient.ask(coachCfg, coachSystemPrompt(), coachMessages.toList()) { reply, error ->
             coachBusy = false
+            if (isFinishing || isDestroyed) {
+                // Screen was rotated / closed while waiting: keep the answer in the stored history.
+                if (reply != null) {
+                    val stored = coachCfg.loadMessages()
+                    stored.add(ChatMsg(false, plain(reply)))
+                    coachCfg.saveMessages(stored)
+                }
+                return@ask
+            }
             list.removeView(typing)
             if (reply != null) {
                 val m = ChatMsg(false, plain(reply))
@@ -1858,6 +1875,7 @@ class MainActivity : Activity() {
         isWarning: Boolean = false,
         onPositive: (() -> Unit)? = null
     ) {
+        if (isFinishing || isDestroyed) return
         activeDialog?.dismiss()
         activeDialog = GlassUi.showGlassDialog(
             context = this,

@@ -1,4 +1,19 @@
 .gradle/
+.idea/
+*.iml
 local.properties
 **/build/
+captures/
+.DS_Store
+
+# Built packages must never be committed (they are published by the CI as GitHub Release assets)
+*.apk
+*.aab
+
+# The decoded keystore is regenerated from release.jks.b64 / the ANDROID_KEYSTORE_B64 secret.
 app/release.jks
+
+# Local-only artifacts: old signing key backup and Claude's intermediate patch files.
+OLD-key-backup-*.jks
+changes.patch
+step1-data-layer.patch

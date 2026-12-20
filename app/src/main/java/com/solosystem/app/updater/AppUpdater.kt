@@ -2,6 +2,8 @@ package com.solosystem.app.updater
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -31,21 +33,8 @@ class AppUpdater(
     var pendingApk: File? = null
         private set
 
-    private fun versionParts(v: String): List<Int> =
-        v.trim().removePrefix("v").split(".", "-").map {
-            it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0
-        }
-
-    private fun isNewer(remote: String, local: String): Boolean {
-        val a = versionParts(remote)
-        val b = versionParts(local)
-        for (i in 0 until maxOf(a.size, b.size)) {
-            val x = a.getOrElse(i) { 0 }
-            val y = b.getOrElse(i) { 0 }
-            if (x != y) return x > y
-        }
-        return false
-    }
+    private fun isNewer(remote: String, local: String): Boolean =
+        VersionComparator.isNewer(remote, local)
 
     fun checkUpdate() {
         if (BuildConfig.REPO == "USERNAME/REPO") {
@@ -111,16 +100,20 @@ class AppUpdater(
             onDownloadProgress(0)
         }
         thread {
+            var conn: HttpURLConnection? = null
             try {
                 val dir = File(activity.cacheDir, "updates")
                 dir.mkdirs()
                 val file = File(dir, "update.apk")
                 if (file.exists()) file.delete()
 
-                val conn = URL(url).openConnection() as HttpURLConnection
+                conn = URL(url).openConnection() as HttpURLConnection
                 conn.setRequestProperty("User-Agent", "SoloSystem-App")
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
+                if (conn.responseCode != 200) {
+                    throw Exception("سرور فایل رو نداد (کد ${conn.responseCode})")
+                }
                 val total = conn.contentLength.toLong()
                 var read = 0L
                 var lastPct = -1
@@ -146,11 +139,20 @@ class AppUpdater(
                         }
                     }
                 }
+                // A truncated APK is the classic cause of "package appears to be invalid" at install time.
+                if (total > 0 && read != total) {
+                    file.delete()
+                    throw Exception("دانلود ناقص موند ($read از $total بایت)؛ دوباره امتحان کن")
+                }
+                if (read < 100_000L) {
+                    file.delete()
+                    throw Exception("فایل دانلودشده APK معتبر نیست")
+                }
                 pendingApk = file
                 ui.post {
                     onStatusText("بررسی و نصب بروزرسانی")
                     onDownloadProgress(null)
-                    installApk(file)
+                    if (!activity.isFinishing && !activity.isDestroyed) installApk(file)
                 }
             } catch (e: Exception) {
                 ui.post {
@@ -158,11 +160,68 @@ class AppUpdater(
                     onDownloadProgress(null)
                     onMessage("دانلود ناموفق", e.message ?: "خطای نامشخص", true)
                 }
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
         }
     }
 
+    // ---------- Pre-install validation ----------
+
+    @Suppress("DEPRECATION")
+    private fun certsOf(info: PackageInfo): Set<String> {
+        val out = HashSet<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo ?: return out
+            val signers = if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            signers?.forEach { out.add(it.toCharsString()) }
+        } else {
+            info.signatures?.forEach { out.add(it.toCharsString()) }
+        }
+        return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCodeOf(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+
+    /**
+     * Checks the downloaded APK against the installed app BEFORE handing it to the system installer.
+     * Android only says "App not installed" for these cases; here the person gets the real reason.
+     * Returns a Persian error message, or null when everything is fine (or could not be determined,
+     * in which case the system installer gets the final say).
+     */
+    private fun preflightProblem(file: File): String? {
+        return try {
+            val pm = activity.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                PackageManager.GET_SIGNING_CERTIFICATES else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+            val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
+                ?: return "فایل دانلودشده یک APK سالم نیست (خراب یا ناقص)"
+            if (archive.packageName != activity.packageName) {
+                return "این APK برای برنامهٔ دیگه‌ای ساخته شده (${archive.packageName})"
+            }
+            val installed = pm.getPackageInfo(activity.packageName, flags)
+            if (versionCodeOf(archive) < versionCodeOf(installed)) {
+                return "نسخهٔ دانلودشده از نسخهٔ نصب‌شده قدیمی‌تره (Downgrade) و اندروید نصبش نمی‌کنه"
+            }
+            val a = certsOf(archive)
+            val b = certsOf(installed)
+            if (a.isNotEmpty() && b.isNotEmpty() && a.intersect(b).isEmpty()) {
+                return "امضای این نسخه با نسخهٔ نصب‌شده فرق داره، برای همین اندروید اجازهٔ آپدیت نمیده. " +
+                    "یه بار برنامه رو حذف کن و نسخهٔ جدید رو نصب کن (توجه: پیشرفت بازی پاک میشه)"
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun installApk(file: File) {
+        preflightProblem(file)?.let {
+            onMessage("نصب انجام نمیشه", it, true)
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             onMessage(
                 "نیاز به دسترسی نصب",

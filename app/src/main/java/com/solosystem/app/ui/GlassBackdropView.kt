@@ -10,6 +10,7 @@ import android.graphics.RadialGradient
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.view.animation.LinearInterpolator
@@ -76,6 +77,7 @@ class GlassBackdropView(context: Context) : View(context) {
     }
 
     private var twinkleAnimator: ValueAnimator? = null
+    private var lastInvalidateMs = 0L
 
     init {
         isClickable = false
@@ -140,7 +142,13 @@ class GlassBackdropView(context: Context) : View(context) {
                     interpolator = LinearInterpolator()
                     addUpdateListener { anim ->
                         twinklePhase = anim.animatedValue as Float
-                        invalidate()
+                        // The twinkle is a very slow (7.2 s) cycle: ~30 fps is visually identical to 60 fps
+                        // but halves the full-screen redraws (CPU/GPU/battery).
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastInvalidateMs >= 32L) {
+                            lastInvalidateMs = now
+                            invalidate()
+                        }
                     }
                     start()
                 }

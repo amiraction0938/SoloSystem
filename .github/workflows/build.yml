@@ -14,9 +14,22 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # SHA-256 of the ONLY signing certificate this app may ever be released with.
+  # If a build is signed with any other key, Android refuses to install it over the existing app
+  # ("App not installed"), so the workflow fails instead of publishing an un-updatable APK.
+  # Change this value ONLY if you deliberately rotate the key (users must then uninstall once).
+  EXPECTED_CERT_SHA256: d75e46d833a4d46324bb61c2868ae620afa4246669f245dad4e87823180c6983
+  APPLICATION_ID: com.solosystem.hunter
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -37,14 +50,37 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           fi
           VERSION="${VERSION#v}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::Invalid version '$VERSION' (expected e.g. 1.2.3)"; exit 1
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: Decode signing key
-        run: base64 --decode app/release.jks.b64 > app/release.jks
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          # Preferred: key stored as a repository secret. Fallback: the committed backup.
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 --decode > app/release.jks
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret not set, using app/release.jks.b64 from the repository"
+            base64 --decode app/release.jks.b64 > app/release.jks
+          fi
+
+      - name: Unit tests
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle testDebugUnitTest --stacktrace
 
       - name: Build APKs (release + debug, same signature)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle assembleRelease assembleDebug \
+          gradle assembleRelease assembleDebug --stacktrace \
             -PappVersion="$VERSION" \
             -PappCode="$(date +%s)" \
             -PrepoSlug="${{ github.repository }}"
@@ -52,11 +88,29 @@ jobs:
           mv app/build/outputs/apk/debug/app-debug.apk SoloSystem-v$VERSION-debug.apk
           ls -l *.apk
 
-      - name: Verify APK
+      - name: Verify APK (signature, identity, alignment)
         run: |
           BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
-          $BT/apksigner verify --verbose --print-certs SoloSystem-v$VERSION.apk
-          $BT/aapt dump badging SoloSystem-v$VERSION.apk | head -5
+          for APK in SoloSystem-v$VERSION.apk SoloSystem-v$VERSION-debug.apk; do
+            echo "=== $APK"
+            $BT/apksigner verify --verbose --print-certs "$APK" | tee /tmp/sig.txt
+            GOT=$(grep -m1 'certificate SHA-256 digest' /tmp/sig.txt | awk '{print $NF}' | tr 'A-F' 'a-f')
+            if [ "$GOT" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$APK is signed with an unexpected key ($GOT). Expected $EXPECTED_CERT_SHA256. Installing it over the existing app would fail."
+              exit 1
+            fi
+            $BT/zipalign -c 4 "$APK" && echo "zipalign OK"
+            $BT/aapt dump badging "$APK" | tee /tmp/badging.txt | head -5
+            grep -q "package: name='$APPLICATION_ID'" /tmp/badging.txt || { echo "::error::Unexpected package name"; exit 1; }
+            grep -q "sdkVersion:'24'" /tmp/badging.txt || { echo "::error::Unexpected minSdk"; exit 1; }
+          done
+
+      - name: Upload APKs as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoloSystem-v${{ env.VERSION }}
+          path: SoloSystem-v*.apk
+          retention-days: 30
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

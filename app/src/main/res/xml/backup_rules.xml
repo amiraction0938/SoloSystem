@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and lower (android:fullBackupContent). Game/profile data stays backed up;
+     only the AI connection settings (Worker URL + app token + cached AI texts) are excluded. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="coach_cfg.xml" />
+</full-backup-content>
